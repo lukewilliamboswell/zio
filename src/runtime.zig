@@ -1406,6 +1406,7 @@ pub const Executor = struct {
     const TaskCleanup = union(enum) {
         none,
         reschedule: *AnyTask,
+        reschedule_behind: *AnyTask,
         park: *AnyTask,
         finish: *AnyTask,
     };
@@ -1421,6 +1422,14 @@ pub const Executor = struct {
             .reschedule => |task| {
                 self.pending_cleanup = .none;
                 self.scheduleTaskLocal(task);
+            },
+            .reschedule_behind => |task| {
+                // Queue behind tasks woken by other threads while this task ran;
+                // the run loop refills the ring from the overflow queue before
+                // picking again because the tick was expired.
+                self.pending_cleanup = .none;
+                if (task == &self.main_task) return;
+                self.run_queue.overflow.push(&task.awaitable.wait_node);
             },
             .park => |task| {
                 self.pending_cleanup = .none;
@@ -1653,6 +1662,42 @@ pub fn yield() Cancelable!void {
         return;
     }
     return task.yieldFrom(exec, .reschedule, .allow_cancel);
+}
+
+/// Cooperatively yield through the executor run loop, bypassing `yield()`'s
+/// empty-queue fast path. Returns error.Canceled if the task was canceled.
+/// Falls back to an OS thread yield if called outside an executor context.
+pub fn yieldThroughLoop() Cancelable!void {
+    const exec = getCurrentExecutorOrNull() orelse {
+        os.thread.yield();
+        return;
+    };
+    const task = exec.current_task orelse {
+        os.thread.yield();
+        return;
+    };
+    return task.yieldFrom(exec, .reschedule, .allow_cancel);
+}
+
+/// Yield a task preempted at the end of a time slice. Marks the current tick
+/// expired so the run loop polls timers, I/O, and tasks woken from other
+/// threads before picking again, and queues this task behind those woken tasks
+/// (`.reschedule_behind`).
+///
+/// Not a cancellation point: a pending cancellation stays pending for the
+/// task's next explicit cancellation point. Falls back to an OS thread yield
+/// if called outside an executor context.
+pub fn yieldBehind() void {
+    const exec = getCurrentExecutorOrNull() orelse {
+        os.thread.yield();
+        return;
+    };
+    const task = exec.current_task orelse {
+        os.thread.yield();
+        return;
+    };
+    exec.tick_expired = true;
+    task.yieldFrom(exec, .reschedule_behind, .no_cancel);
 }
 
 /// Cooperatively yield, but only if enough other tasks are waiting (a cheap
@@ -3568,4 +3613,307 @@ test "debug_cancel: reports a task that parks after swallowing error.Canceled" {
     propagating.cancel();
     try swallowing.join();
     try propagating.join();
+}
+
+test "runtime: yieldThroughLoop and yieldBehind without an executor are no-ops" {
+    try yieldThroughLoop();
+    yieldBehind();
+
+    if (!builtin.single_threaded) {
+        const H = struct {
+            fn call(failed: *std.atomic.Value(bool)) void {
+                yieldThroughLoop() catch {
+                    failed.store(true, .release);
+                    return;
+                };
+                yieldBehind();
+            }
+        };
+        var failed: std.atomic.Value(bool) = .init(false);
+        const thread = try std.Thread.spawn(.{}, H.call, .{&failed});
+        thread.join();
+        try std.testing.expect(!failed.load(.acquire));
+    }
+}
+
+test "runtime: yieldThroughLoop yields to ready tasks and timers" {
+    const runtime = try Runtime.init(std.testing.allocator, .{ .executors = .exact(1) });
+    defer runtime.deinit();
+
+    var counter: usize = 0;
+    var timer_fired: bool = false;
+
+    const H = struct {
+        fn yieldingTask(counter_ptr: *usize) !void {
+            for (0..10) |_| {
+                counter_ptr.* += 1;
+                try yieldThroughLoop();
+            }
+        }
+
+        fn timerTask(fired: *bool) !void {
+            try sleep(.fromMilliseconds(1));
+            fired.* = true;
+        }
+
+        fn spinnerTask(stop: *std.atomic.Value(bool)) !void {
+            const deadline = Timestamp.now(.monotonic).addDuration(.fromSeconds(2));
+            while (!stop.load(.acquire)) {
+                if (Timestamp.now(.monotonic).toNanoseconds() >= deadline.toNanoseconds()) return error.Timeout;
+                try yieldThroughLoop();
+            }
+        }
+
+        fn stopTimerTask(stop: *std.atomic.Value(bool)) !void {
+            try sleep(.fromMilliseconds(1));
+            stop.store(true, .release);
+        }
+    };
+
+    var yield_handle = try runtime.spawn(H.yieldingTask, .{&counter});
+    defer yield_handle.cancel();
+    var timer_handle = try runtime.spawn(H.timerTask, .{&timer_fired});
+    defer timer_handle.cancel();
+
+    const deadline = Timestamp.now(.monotonic).addDuration(.fromSeconds(2));
+    while (counter < 10 or !timer_fired) {
+        if (Timestamp.now(.monotonic).toNanoseconds() >= deadline.toNanoseconds()) return error.Timeout;
+        try yieldThroughLoop();
+    }
+
+    try yield_handle.join();
+    try timer_handle.join();
+    try std.testing.expectEqual(10, counter);
+    try std.testing.expect(timer_fired);
+
+    // A spawned task spinning on yieldThroughLoop() still lets timers run.
+    var stop: std.atomic.Value(bool) = .init(false);
+    var group: Group = .init;
+    defer group.cancel();
+    try group.spawn(H.stopTimerTask, .{&stop});
+    try group.spawn(H.spinnerTask, .{&stop});
+    try group.wait();
+    try std.testing.expect(!group.hasFailed());
+    try std.testing.expect(stop.load(.acquire));
+}
+
+test "runtime: yieldThroughLoop observes cancellation" {
+    const runtime = try Runtime.init(std.testing.allocator, .{});
+    defer runtime.deinit();
+
+    const State = struct {
+        calls: usize = 0,
+        canceled: bool = false,
+        missed: bool = false,
+    };
+
+    const H = struct {
+        fn selfCancelTask() Cancelable!void {
+            var ch = CancelHandle.current();
+            defer ch.deinit();
+            ch.requestCancel();
+            try yieldThroughLoop();
+        }
+
+        fn loopingTask(state: *State) Cancelable!void {
+            while (true) {
+                try yieldThroughLoop();
+                state.calls += 1;
+                if (state.canceled) {
+                    state.missed = true;
+                    return;
+                }
+            }
+        }
+
+        fn cancelingTask(state: *State, target: *JoinHandle(Cancelable!void)) Cancelable!void {
+            while (state.calls == 0) try yield();
+            state.canceled = true;
+            target.requestCancel();
+        }
+    };
+
+    var self_cancel = try runtime.spawn(H.selfCancelTask, .{});
+    defer self_cancel.cancel();
+    try std.testing.expectError(error.Canceled, self_cancel.join());
+
+    var state: State = .{};
+    var looping = try runtime.spawn(H.loopingTask, .{&state});
+    defer looping.cancel();
+    var canceling = try runtime.spawn(H.cancelingTask, .{ &state, &looping });
+    defer canceling.cancel();
+
+    try canceling.join();
+    try std.testing.expectError(error.Canceled, looping.join());
+    try std.testing.expect(state.calls > 0);
+    try std.testing.expect(!state.missed);
+}
+
+test "runtime: yieldBehind works on main_task and spawned tasks" {
+    const runtime = try Runtime.init(std.testing.allocator, .{ .executors = .exact(1) });
+    defer runtime.deinit();
+
+    // Calling yieldBehind() on main_task with no other tasks returns immediately.
+    yieldBehind();
+
+    var counter: usize = 0;
+
+    const H = struct {
+        fn task(counter_ptr: *usize) usize {
+            for (0..10) |_| {
+                counter_ptr.* += 1;
+                yieldBehind();
+            }
+            return counter_ptr.*;
+        }
+    };
+
+    var handle = try runtime.spawn(H.task, .{&counter});
+    defer handle.cancel();
+
+    const deadline = Timestamp.now(.monotonic).addDuration(.fromSeconds(2));
+    while (counter < 10) {
+        if (Timestamp.now(.monotonic).toNanoseconds() >= deadline.toNanoseconds()) return error.Timeout;
+        yieldBehind();
+    }
+
+    try std.testing.expectEqual(10, handle.join());
+}
+
+test "runtime: yieldBehind is not a cancellation point" {
+    const runtime = try Runtime.init(std.testing.allocator, .{});
+    defer runtime.deinit();
+
+    const H = struct {
+        fn preCanceledCheckCancel(survived: *bool) Cancelable!void {
+            var ch = CancelHandle.current();
+            defer ch.deinit();
+            ch.requestCancel();
+
+            yieldBehind();
+            survived.* = true;
+
+            try checkCancel();
+        }
+
+        fn preCanceledYield(survived: *bool) Cancelable!void {
+            var ch = CancelHandle.current();
+            defer ch.deinit();
+            ch.requestCancel();
+
+            yieldBehind();
+            survived.* = true;
+
+            try yield();
+        }
+
+        const RaceState = struct {
+            started: std.atomic.Value(bool) = .init(false),
+            cancel_sent: std.atomic.Value(bool) = .init(false),
+            survived_after_cancel: usize = 0,
+        };
+
+        fn loopingTask(state: *RaceState) Cancelable!void {
+            state.started.store(true, .release);
+            while (!state.cancel_sent.load(.acquire)) {
+                yieldBehind();
+            }
+            // Cancel is now pending; another yieldBehind() must still not deliver it.
+            yieldBehind();
+            state.survived_after_cancel += 1;
+            try checkCancel();
+        }
+
+        fn cancelingTask(state: *RaceState, target: *JoinHandle(Cancelable!void)) Cancelable!void {
+            while (!state.started.load(.acquire)) try yield();
+            target.requestCancel();
+            state.cancel_sent.store(true, .release);
+        }
+    };
+
+    var survived_check = false;
+    var h1 = try runtime.spawn(H.preCanceledCheckCancel, .{&survived_check});
+    defer h1.cancel();
+    try std.testing.expectError(error.Canceled, h1.join());
+    try std.testing.expect(survived_check);
+
+    var survived_yield = false;
+    var h2 = try runtime.spawn(H.preCanceledYield, .{&survived_yield});
+    defer h2.cancel();
+    try std.testing.expectError(error.Canceled, h2.join());
+    try std.testing.expect(survived_yield);
+
+    var race: H.RaceState = .{};
+    var looping = try runtime.spawn(H.loopingTask, .{&race});
+    defer looping.cancel();
+    var canceling = try runtime.spawn(H.cancelingTask, .{ &race, &looping });
+    defer canceling.cancel();
+
+    try canceling.join();
+    try std.testing.expectError(error.Canceled, looping.join());
+    try std.testing.expectEqual(1, race.survived_after_cancel);
+}
+
+test "runtime: yieldBehind places task behind overflow-woken tasks" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+
+    const Event = @import("sync/Event.zig");
+
+    const H = struct {
+        const Ctx = struct {
+            event: Event = .init,
+            waiter_started: std.atomic.Value(bool) = .init(false),
+            spinner_ready: std.atomic.Value(bool) = .init(false),
+            wake_sent: std.atomic.Value(bool) = .init(false),
+            waiter_ran: std.atomic.Value(bool) = .init(false),
+            saw_waiter_first: std.atomic.Value(bool) = .init(false),
+        };
+
+        fn waiter(ctx: *Ctx) !void {
+            ctx.waiter_started.store(true, .release);
+            try ctx.event.wait();
+            ctx.waiter_ran.store(true, .release);
+        }
+
+        fn spinner(ctx: *Ctx) !void {
+            defer ctx.spinner_ready.store(true, .release);
+            while (!ctx.waiter_started.load(.acquire)) try yield();
+
+            // On a single-executor runtime, waiter has already parked once we
+            // observe waiter_started. Signal the foreign thread and stay on CPU
+            // until it pushes waiter onto this executor's overflow queue.
+            ctx.spinner_ready.store(true, .release);
+            while (!ctx.wake_sent.load(.acquire)) std.atomic.spinLoopHint();
+
+            // Single yieldBehind() must queue us behind waiter on the overflow
+            // queue and expire the tick so waiter runs before we resume.
+            yieldBehind();
+            ctx.saw_waiter_first.store(ctx.waiter_ran.load(.acquire), .release);
+        }
+
+        fn signaler(ctx: *Ctx) void {
+            while (!ctx.spinner_ready.load(.acquire)) os.thread.yield();
+            ctx.event.set();
+            ctx.wake_sent.store(true, .release);
+        }
+    };
+
+    const runtime = try Runtime.init(std.testing.allocator, .{ .executors = .exact(1) });
+    defer runtime.deinit();
+
+    var ctx: H.Ctx = .{};
+
+    var group: Group = .init;
+    defer group.cancel();
+
+    try group.spawn(H.waiter, .{&ctx});
+    try group.spawn(H.spinner, .{&ctx});
+
+    const thread = try std.Thread.spawn(.{}, H.signaler, .{&ctx});
+    defer thread.join();
+
+    try group.wait();
+    try std.testing.expect(!group.hasFailed());
+    try std.testing.expect(ctx.waiter_ran.load(.acquire));
+    try std.testing.expect(ctx.saw_waiter_first.load(.acquire));
 }

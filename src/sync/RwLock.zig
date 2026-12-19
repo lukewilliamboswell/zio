@@ -63,10 +63,16 @@ pub const init: RwLock = .{};
 /// is currently held by any reader or writer.
 pub fn tryLock(self: *RwLock) bool {
     if (self.mutex.tryLock()) {
-        const state = @atomicLoad(usize, &self.state, .seq_cst);
-        if (state & reader_mask == 0) {
-            _ = @atomicRmw(usize, &self.state, .Or, is_writing, .seq_cst);
-            return true;
+        var state = @atomicLoad(usize, &self.state, .seq_cst);
+        while (state & reader_mask == 0) {
+            state = @cmpxchgWeak(
+                usize,
+                &self.state,
+                state,
+                state | is_writing,
+                .seq_cst,
+                .seq_cst,
+            ) orelse return true;
         }
         self.mutex.unlock();
     }
@@ -458,4 +464,116 @@ test "RwLock canceled writer must not leave a semaphore permit" {
         try std.testing.expect(rwlock.tryLock());
         rwlock.unlock();
     }
+}
+
+test "RwLock tryLock vs concurrent readers mutual exclusion and no permit leak" {
+    const runtime = try Runtime.init(std.testing.allocator, .{ .executors = .exact(4) });
+    defer runtime.deinit();
+
+    var rwlock = RwLock.init;
+    var active_readers = std.atomic.Value(usize).init(0);
+    var active_writers = std.atomic.Value(usize).init(0);
+    var violations = std.atomic.Value(usize).init(0);
+
+    const iterations = 20_000;
+
+    const TestFn = struct {
+        fn tryWriter(
+            rw: *RwLock,
+            readers: *std.atomic.Value(usize),
+            writers: *std.atomic.Value(usize),
+            v: *std.atomic.Value(usize),
+        ) !void {
+            for (0..iterations) |i| {
+                if (rw.tryLock()) {
+                    defer rw.unlock();
+                    const prev_w = writers.fetchAdd(1, .seq_cst);
+                    defer _ = writers.fetchSub(1, .seq_cst);
+
+                    if (prev_w != 0 or readers.load(.seq_cst) != 0) {
+                        _ = v.fetchAdd(1, .monotonic);
+                    }
+                    std.atomic.spinLoopHint();
+                    if (writers.load(.seq_cst) != 1 or readers.load(.seq_cst) != 0) {
+                        _ = v.fetchAdd(1, .monotonic);
+                    }
+                } else {
+                    std.atomic.spinLoopHint();
+                }
+                if (i % 256 == 0) try yield();
+            }
+        }
+
+        fn tryReader(
+            rw: *RwLock,
+            readers: *std.atomic.Value(usize),
+            writers: *std.atomic.Value(usize),
+            v: *std.atomic.Value(usize),
+        ) !void {
+            for (0..iterations) |i| {
+                if (rw.tryLockShared()) {
+                    defer rw.unlockShared();
+                    _ = readers.fetchAdd(1, .seq_cst);
+                    defer _ = readers.fetchSub(1, .seq_cst);
+
+                    if (writers.load(.seq_cst) != 0) {
+                        _ = v.fetchAdd(1, .monotonic);
+                    }
+                    std.atomic.spinLoopHint();
+                    if (writers.load(.seq_cst) != 0) {
+                        _ = v.fetchAdd(1, .monotonic);
+                    }
+                } else {
+                    std.atomic.spinLoopHint();
+                }
+                if (i % 256 == 0) try yield();
+            }
+        }
+
+        fn blockingReader(
+            rw: *RwLock,
+            readers: *std.atomic.Value(usize),
+            writers: *std.atomic.Value(usize),
+            v: *std.atomic.Value(usize),
+        ) !void {
+            for (0..iterations) |i| {
+                {
+                    try rw.lockShared();
+                    defer rw.unlockShared();
+                    _ = readers.fetchAdd(1, .seq_cst);
+                    defer _ = readers.fetchSub(1, .seq_cst);
+
+                    if (writers.load(.seq_cst) != 0) {
+                        _ = v.fetchAdd(1, .monotonic);
+                    }
+                    std.atomic.spinLoopHint();
+                    if (writers.load(.seq_cst) != 0) {
+                        _ = v.fetchAdd(1, .monotonic);
+                    }
+                }
+                if (i % 256 == 0) try yield();
+            }
+        }
+    };
+
+    var group: Group = .init;
+    defer group.cancel();
+
+    try group.spawn(TestFn.tryWriter, .{ &rwlock, &active_readers, &active_writers, &violations });
+    try group.spawn(TestFn.tryWriter, .{ &rwlock, &active_readers, &active_writers, &violations });
+    try group.spawn(TestFn.tryReader, .{ &rwlock, &active_readers, &active_writers, &violations });
+    try group.spawn(TestFn.blockingReader, .{ &rwlock, &active_readers, &active_writers, &violations });
+
+    try group.wait();
+    try std.testing.expect(!group.hasFailed());
+
+    try std.testing.expectEqual(0, violations.load(.acquire));
+    try std.testing.expectEqual(0, active_readers.load(.acquire));
+    try std.testing.expectEqual(0, active_writers.load(.acquire));
+    try std.testing.expectEqual(0, rwlock.state);
+    try std.testing.expectEqual(0, rwlock.semaphore.permits);
+
+    // Lock must remain usable after contention.
+    try std.testing.expect(rwlock.tryLock());
+    rwlock.unlock();
 }

@@ -5,6 +5,7 @@
 /notes
 /.zig-cache
 /zig-out
+/_apalache-out
 /test-file
 /test-allow-directory
 /test-allow-directory.fifo

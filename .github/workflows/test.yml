@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        zig_version: ['0.17.0']
+        zig_version: ['0.17.1']
         mode: [debug, release]
         config:
           - { os: ubuntu-24.04, target: native, backends: 'linux io_uring epoll poll' }
@@ -33,6 +33,11 @@ jobs:
           - { os: ubuntu-latest, target: x86_64-freebsd, vm: freebsd, backends: 'kqueue poll' }
           - { os: ubuntu-latest, target: x86_64-netbsd, vm: netbsd, backends: 'kqueue poll' }
           - { os: ubuntu-latest, target: x86_64-openbsd, vm: openbsd, backends: 'kqueue poll' }
+        # Check the minimum supported Zig version on one native backend.
+        include:
+          - zig_version: '0.17.0'
+            mode: debug
+            config: { os: ubuntu-24.04, target: native, backends: 'linux' }
 
     runs-on: ${{ matrix.config.os }}
 
@@ -135,7 +140,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        zig_version: ['0.17.0']
+        zig_version: ['0.17.1']
         mode: [debug, release]
         scheduling: [pinned, single_executor]
 
@@ -170,7 +175,7 @@ jobs:
     - name: Setup Zig
       uses: mlugg/setup-zig@v2
       with:
-        version: '0.17.0'
+        version: '0.17.1'
 
     - name: Build and test
       shell: bash
