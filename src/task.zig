@@ -361,7 +361,11 @@ pub const AnyTask = struct {
         return &self.getRuntime().thread_pool;
     }
 
-    pub const YieldMode = enum { park, reschedule };
+    /// - `.park`: Suspend until resumed (I/O, sync primitives, timeout, cancellation).
+    /// - `.reschedule`: Reschedule onto the local run queue immediately.
+    /// - `.reschedule_behind`: Reschedule to the back of the overflow queue,
+    ///   behind any tasks woken from other threads while this task ran.
+    pub const YieldMode = enum { park, reschedule, reschedule_behind };
 
     /// Cooperatively yield control to other tasks.
     ///
@@ -411,6 +415,7 @@ pub const AnyTask = struct {
         executor.pending_cleanup = switch (mode) {
             .park => .{ .park = self },
             .reschedule => .{ .reschedule = self },
+            .reschedule_behind => .{ .reschedule_behind = self },
         };
 
         if (self == &executor.main_task) {
