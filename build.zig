@@ -31,7 +31,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = target.result.os.tag != .freestanding,
     });
-    zio.addOptions("zio_build_options", build_options.create(b));
+    const zio_options = build_options.create(b);
+    zio.addOptions("zio_build_options", zio_options);
 
     const zio_lib = b.addLibrary(.{
         .name = "zio",
@@ -108,6 +109,7 @@ pub fn build(b: *std.Build) void {
     }
 
     addStandaloneTests(b, target, build_options);
+    @import("models/build.zig").add(b, target, optimize, zio, zio_options);
 
     // Tests
     const emit_test_bin = b.option(bool, "emit-test-bin", "Build test binary without running") orelse false;
