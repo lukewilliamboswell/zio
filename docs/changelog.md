@@ -21,6 +21,8 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- Added CI coverage for Zig 0.17.1 while keeping Zig 0.17.0 as the minimum supported version.
+
 - Added `File.readStreamingVec` and `File.writeStreamingVec`, plus `File.writeAll` and
   `File.writeStreamingAll`, which loop over short writes.
 

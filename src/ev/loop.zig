@@ -992,8 +992,8 @@ pub const Loop = struct {
             completion.reset();
         }
 
-        // Only a request made before the first submission carries over.
-        // A dead completion retains the previous request for its callback.
+        // A .new completion can carry a pending cancellation, even after tryDisarm.
+        // A .dead completion retains the previous request for its callback.
         const canceled_before_add = old.phase == .new and old.cancel_requested;
         if (canceled_before_add and completion.op != .group) {
             completion.setError(error.Canceled);
